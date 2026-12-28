@@ -4,7 +4,7 @@
 //  - Calendar: one or more iCal feeds in CALENDAR_ICS_URL (comma separated) -> calendar_events.
 //  - Google Tasks: two-way sync with the commitments table (push the brain's changes, then pull ticks).
 //  - Google Calendar: planned time blocks pushed to the separate Brain calendar.
-import { db, handler, requireCron } from '../_shared/lib.ts';
+import { db, handler, requireCron, TZ } from '../_shared/lib.ts';
 import { ingestOne } from '../_shared/ingest.ts';
 import { gConfigured, pullGoogleTasks, pushGoogleTasks } from '../_shared/gtasks.ts';
 import { pushCalendarBlocks } from '../_shared/gcal.ts';
@@ -95,7 +95,7 @@ export function icsDate(v: string, tzid?: string): Date {
   if (!m) return new Date(v);
   const [, y, mo, d, h = '00', mi = '00', s = '00', z] = m;
   if (z) return new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +s));
-  const tz = tzid ?? Deno.env.get('BRAIN_TIMEZONE') ?? 'America/New_York';
+  const tz = tzid ?? TZ;
   const wall = Date.UTC(+y, +mo - 1, +d, +h, +mi, +s);
   const offsetAt = (t: number) => {
     const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23',

@@ -1,13 +1,13 @@
 // Google Calendar: planned time blocks are written to a separate "Brain" calendar that the brain creates.
-// Scope calendar.app.created: the brain can only see and change calendars it created itself, never his others.
+// Scope calendar.app.created: the brain can only see and change calendars it created itself, never their others.
 // Uses the same Google sign-in as Google Tasks (gauth asks for both scopes).
-import { db } from './lib.ts';
+import { db, TZ } from './lib.ts';
 import { accessToken } from './gtasks.ts';
 
 export const GCAL_SCOPE = 'https://www.googleapis.com/auth/calendar.app.created';
 const API = 'https://www.googleapis.com/calendar/v3';
 const CAL_NAME = 'Brain';
-const TZ = 'America/New_York';
+
 
 class NeedsSignIn extends Error {}
 

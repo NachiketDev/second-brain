@@ -1,0 +1,3 @@
+-- Run against a live brain (SQL editor or MCP execute_sql). Returns the schema as JSON by section;
+-- save the "ddl" value as ddl1.json, then run tools/make_baseline.py to regenerate the baseline.
+-- Sequence defaults are rewritten to serial columns by make_baseline.py.

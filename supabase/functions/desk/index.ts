@@ -3,7 +3,7 @@
 // v1: GET returns the brain_desk bundle; POST {action:'done'|'dropped'|'open', id} marks one of HIS commitments.
 // v2: GET ?view=control|goals|workbench|people|person|week|review|trust|health|diary|mirror|why (+ org, id, week_start, month, q, kind)
 //     returns that desk_* screen; POST {op, ...} runs one of a few fixed writes (mark, set_priorities, update_pursuit, plan_block, delete_block, update_task, edit_diary, mirror_answer, mirror_decide, mirror_commit, mirror_close, suggestion_done, dismiss_suggestion) (all through brain_* functions).
-// Nothing is ever sent to anyone from here; Google Tasks gets a copy of his own task changes.
+// Nothing is ever sent to anyone from here; Google Tasks gets a copy of their own task changes.
 import { checkSecret, db } from '../_shared/lib.ts';
 import { gConfigured, pushGoogleTasks } from '../_shared/gtasks.ts';
 

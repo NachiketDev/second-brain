@@ -1,13 +1,12 @@
 // AGENTS (cron hourly): read the brain + what changed, and write PROPOSALS. Suggest-only: nothing here
-// touches Todoist, your calendar or email. You approve from the daily digest; `act` executes.
-//
-//  (todo: retired 18 Nov. His own tasks go straight to his lists and Google Tasks, no approval step)
+// touches your calendar or email. Anything that goes to other people needs their explicit yes.
+//  (todo: retired 18 Nov. Their own tasks go straight to their lists and Google Tasks, no approval step)
 //  deadline  your task due within 3 days       -> "Block prep time?" (Google Calendar link); never for
 //            a task that is attending an event (is_event), which has its own time already
-//  followup  someone owes you, 5+ days quiet   -> drafted nudge
+//  followup  someone owes YOU, 5+ days quiet   -> drafted nudge
 //  review    a commitment's premise changed    -> "Keep or drop?" with the reason
 //  (meeting briefings are written by the scheduled Claude task via briefing_candidates())
-import { db, fmtDate, handler, requireCron } from '../_shared/lib.ts';
+import { db, fmtDate, handler, requireCron, owner } from '../_shared/lib.ts';
 
 // deno-lint-ignore no-explicit-any
 type Row = Record<string, any>;
@@ -27,7 +26,6 @@ function gcalLink(title: string, date: string, details: string) {
 
 async function propose(sb: ReturnType<typeof db>, items: Proposal[]) {
   if (!items.length) return 0;
-  // every row needs the same columns, or PostgREST sends NULL for the missing ones
   const rows = items.map(p => ({ body: null, payload: {}, related: {}, priority: 2, ...p }));
   const { data, error } = await sb.from('proposals')
     .upsert(rows, { onConflict: 'dedupe_key', ignoreDuplicates: true }).select('id');
@@ -70,11 +68,11 @@ async function commitmentAgents(sb: ReturnType<typeof db>, names: Map<string, st
         body: `Promised ${fmtDate(c.source_at)}. Draft nudge:\n\nHi ${first(who)},\n\nThanks again for the time on ` +
               `${fmtDate(c.source_at, { month: 'long', day: 'numeric' })}. You'd mentioned you could ${
                 c.action.replace(new RegExp(`^${first(who)}( to)?:?\\s*`, 'i'), '').replace(/^\w/, (m: string) => m.toLowerCase())}` +
-              `. Just following up whenever you have a moment. Really appreciate it.\n\nBest,\n<your name>`,
+              `. Just following up whenever you have a moment. Really appreciate it.\n\nBest,\n${owner.name.split(' ')[0]}`,
         related: { commitment_id: c.id, entity: c.owner } });
     }
   }
-  // a moved deadline makes the old deadline suggestion obsolete
+  // a moved deadline (or a task that turned out to be an event) makes the old deadline suggestion obsolete
   await sb.from('proposals').update({ status: 'expired' }).eq('agent', 'deadline').eq('status', 'pending')
     .not('dedupe_key', 'in', `(${out.filter(p => p.agent === 'deadline').map(p => `"${p.dedupe_key}"`).join(',') || '""'})`);
   return propose(sb, out);

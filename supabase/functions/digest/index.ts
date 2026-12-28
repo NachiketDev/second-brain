@@ -40,7 +40,6 @@ Deno.serve(handler(async (req) => {
   const P = (props.data ?? []) as Row[];
   const by = (k: string) => P.filter(p => p.kind === k);
 
-  // what changed, grouped by the source that caused it
   const groups = new Map<string, Row[]>();
   for (const c of (changes.data ?? []) as Row[]) {
     const k = c.source_title ? `${c.source_title} · ${fmtDate(c.source_at)}` : 'Your decisions';
