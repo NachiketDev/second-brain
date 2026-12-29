@@ -516,15 +516,17 @@ function errText(e) {
 }
 // Outside Claude (the page opened as a file or from any web host) it talks to the brain's desk endpoint with
 // the connector token, kept only in this browser.
-const DESK_API = 'https://<your-project-ref>.supabase.co/functions/v1/desk';
+// The project address comes from the connector URL pasted once (https://<ref>.supabase.co/functions/v1/brain-mcp/<token>).
+let BASE = store.get('brain_base');
+const deskApi = () => BASE + '/functions/v1/desk';
 const cleanToken = (v) => String(v ?? '').trim().replace(/^.*\//, '').replace(/[?#].*$/, '');
 let TOKEN = cleanToken(store.get('brain_token'));
 const OP_FOR = { update_task: 'update_task', mark_commitment: 'mark', set_priorities: 'set_priorities', update_pursuit: 'update_pursuit', plan_block: 'plan_block', delete_block: 'delete_block', edit_diary: 'edit_diary', mirror_answer: 'mirror_answer', mirror_decide: 'mirror_decide', mirror_commit: 'mirror_commit', mirror_close: 'mirror_close', suggestion_done: 'suggestion_done', dismiss_suggestion: 'dismiss_suggestion' };
 const withTimeout = (p) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej({ code: 'server_unavailable' }), VIEW_TIMEOUT))]);
 async function direct(method, query, body) {
-  if (!TOKEN) throw { code: 'no_token' };
+  if (!TOKEN || !BASE) throw { code: 'no_token' };
   let r;
-  try { r = await withTimeout(fetch(DESK_API + (query ? '?' + new URLSearchParams(query) : ''), { method, cache: 'no-store',
+  try { r = await withTimeout(fetch(deskApi() + (query ? '?' + new URLSearchParams(query) : ''), { method, cache: 'no-store',
     headers: { 'x-brain-token': TOKEN, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined })); }
   catch (e) { if (e?.code) throw e; throw { code: 'offline', message: String(e?.message ?? e) }; }
   if (r.status === 404) throw { code: 'bad_token' };
@@ -844,10 +846,10 @@ function renderWork() {
   const tree = (pid, depth) => (byParent.get(pid) ?? []).filter(p => p.status === 'active' || p.status === 'paused').map(p => prow(p, depth > 0) + (p.kind === 'area' ? '' : tree(p.id, depth + 1))).join('');
   const streams = (byParent.get('recruiting') ?? []).filter(p => p.kind !== 'firm' && (p.status === 'active' || p.status === 'paused'));
   return `<div class="page">
-    <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap"><h1 class="h1">Recruiting</h1><span class="muted">${firms.filter(f => f.stage !== 'closed').length} active firms${deadlines ? ` · ${deadlines} deadline${deadlines === 1 ? '' : 's'} in the next 3 weeks` : ''}</span></div>
+    <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap"><h1 class="h1">Pipeline</h1><span class="muted">${firms.filter(f => f.stage !== 'closed').length} active firms${deadlines ? ` · ${deadlines} deadline${deadlines === 1 ? '' : 's'} in the next 3 weeks` : ''}</span></div>
     ${recruiting?.next_move || recruiting?.summary ? `<div class="muted" style="margin-top:-12px">${recruiting.summary ? esc(recruiting.summary) : ''}${recruiting.next_move ? ` <b style="color:var(--ink);font-weight:500">Next: ${esc(recruiting.next_move.action)}</b>` : ''}</div>` : ''}
     <section class="board" aria-label="Pipeline. Drag a firm to another stage, or use its stage menu."><div class="cols">${cols}</div></section>
-    <section class="card" aria-label="Workstreams"><h2 class="h" style="margin-bottom:4px">Workstreams</h2>${streams.map(p => prow(p, false) + tree(p.id, 1)).join('') || '<div class="empty">No recruiting workstreams.</div>'}</section>
+    <section class="card" aria-label="Workstreams"><h2 class="h" style="margin-bottom:4px">Workstreams</h2>${streams.map(p => prow(p, false) + tree(p.id, 1)).join('') || '<div class="empty">No workstreams yet. Tell Claude about a job search or project and it appears here.</div>'}</section>
     <section class="card" aria-label="Other pursuits"><h2 class="h" style="margin-bottom:4px">Other pursuits</h2>${(byParent.get('') ?? []).filter(p => p.id !== 'recruiting' && (p.status === 'active' || p.status === 'paused')).map(p => prow(p, false) + tree(p.id, 1)).join('') || '<div class="empty">None yet.</div>'}</section>
   </div>`;
 }
@@ -1646,18 +1648,20 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && ['
 function setup(msg) {
   $('#main').innerHTML = `<form class="notice" id="setupForm" style="display:grid;gap:10px">
     <b>Connect this desk to your brain</b><span>${esc(msg)}</span>
-    <input id="tok" type="password" autocomplete="off" placeholder="Connector token, or the whole connector URL" style="padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:transparent">
+    <input id="tok" type="password" autocomplete="off" placeholder="Your connector URL (https://….supabase.co/functions/v1/brain-mcp/…)" style="padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:transparent">
     <div><button class="btn primary" type="submit">Connect</button></div>
-    <span class="muted" style="font-size:12.5px">Kept only in this browser. It is the same token as the Second Brain connector (the part after the last / of its URL).</span></form>`;
-  $('#setupForm').onsubmit = async (e) => { e.preventDefault(); TOKEN = cleanToken($('#tok').value); store.set('brain_token', TOKEN); await start(); };
+    <span class="muted" style="font-size:12.5px">Kept only in this browser. Paste the connector_url that ./install.sh printed (./install.sh show prints it again).</span></form>`;
+  $('#setupForm').onsubmit = async (e) => { e.preventDefault(); const v = $('#tok').value.trim(); const m = v.match(/^(https:\/\/[a-z0-9]+\.supabase\.co)\//i);
+    if (!m) return setup('Paste the whole connector URL, starting with https:// and ending with your token.');
+    BASE = m[1]; store.set('brain_base', BASE); TOKEN = cleanToken(v); store.set('brain_token', TOKEN); await start(); };
 }
 async function start() {
   try { if (!MCP) await direct('GET', { view: 'health' }); }
-  catch (e) { if (e.code === 'bad_token' || e.code === 'no_token') return setup(e.code === 'bad_token' ? 'That token was not accepted. Paste it again.' : 'Paste the brain connector token once. After that the desk loads by itself and refreshes every minute.'); }
+  catch (e) { if (e.code === 'bad_token' || e.code === 'no_token') return setup(e.code === 'bad_token' ? 'That token was not accepted. Paste it again.' : 'Paste your connector URL once. After that the desk loads by itself and refreshes every minute.'); }
   await load();
   if (screen() !== 'today') load('today', true);
 }
-$('#tokenBtn').onclick = () => { store.set('brain_token', ''); TOKEN = ''; setup('Enter the brain connector token.'); };
+$('#tokenBtn').onclick = () => { store.set('brain_token', ''); TOKEN = ''; setup('Paste your connector URL.'); };
 (async function boot() {
   try { MCP = window.claude?.use ? await window.claude.use('mcp') : null; } catch { MCP = null; }
   if (!MCP) $('#tokenBtn').hidden = false;

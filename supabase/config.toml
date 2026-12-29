@@ -1,12 +1,22 @@
-# Functions authenticate themselves (CRON_SECRET, INGEST_SECRET, per-proposal tokens),
-# so Supabase's JWT check is turned off for each of them.
+# Second Brain. Every function authenticates itself with a secret kept in the database Vault
+# (cron secret, connector token, agent key), so Supabase's JWT check is turned off for each.
+project_id = "second-brain"
+
 [functions.ingest]
 verify_jwt = false
 [functions.poll]
+verify_jwt = false
+[functions.compiler]
 verify_jwt = false
 [functions.agents]
 verify_jwt = false
 [functions.digest]
 verify_jwt = false
-[functions.act]
+[functions.brain-mcp]
+verify_jwt = false
+[functions.desk]
+verify_jwt = false
+[functions.agent-mcp]
+verify_jwt = false
+[functions.gauth]
 verify_jwt = false

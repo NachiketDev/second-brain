@@ -1,4 +1,5 @@
--- Synthetic sample data: ten fictional events, compiled. Load after the migrations to try the brain.
+-- Fictional demo data: ten made-up meetings, compiled into people, facts and tasks. Load with ./install.sh demo,
+-- remove with ./install.sh demo-clear. Every person and firm here is invented.
 -- All people and firms here are invented.
 do $$ declare rid bigint; d jsonb; begin
   insert into raw_events (provider, external_id, content_hash, kind, occurred_at, title, consent_scope, payload, content)

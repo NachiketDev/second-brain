@@ -16,6 +16,9 @@ export const owner = { name: 'the owner', pronouns: 'they', emails: [] as string
 export let TZ = Deno.env.get('BRAIN_TIMEZONE') ?? 'UTC';
 let ownerAt = 0;
 
+/** Forget the cached settings so the next loadOwner() reads them again (after setup). */
+export function ownerReset() { ownerAt = 0; }
+
 export async function loadOwner() {
   if (Date.now() - ownerAt < 60_000) return owner;
   const { data } = await db().from('kv').select('key, value')

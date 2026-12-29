@@ -4009,7 +4009,7 @@ begin
       if pid like 'firm:%' then
         org := substr(pid, 6);
         pups := pups || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object('id', pid, 'kind', 'firm', 'parent_id', 'recruiting',
-          'goal_id', 'box:career', 'org_entity', org,
+          'goal_id', (select g.id from goals g where g.id = 'box:career'), 'org_entity', org,
           'title', coalesce(p->>'title', (select name from entities where id = org),
                             (select ne->>'name' from jsonb_array_elements(newents) ne where ne->>'id' = org), org),
           'stage', p->>'stage', 'summary', p->>'summary', 'deadline', p->>'deadline', 'status', p->>'status')));
@@ -4030,7 +4030,7 @@ begin
     if pid is not null and not exists (select 1 from pursuits where id = pid) and not (pid = any(newp)) then pid := null; end if;
     gid := c->>'goal_id';
     if gid is not null and not exists (select 1 from goals where id = gid) then gid := null; end if;
-    if brain_ent_ref(c->>'owner', refmap) = 'me' and pid is null and gid is null and c->>'pursuit_id' like 'firm:%' then gid := 'box:career'; end if;
+    if brain_ent_ref(c->>'owner', refmap) = 'me' and pid is null and gid is null and c->>'pursuit_id' like 'firm:%' then gid := (select g.id from goals g where g.id = 'box:career'); end if;
     comms := comms || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
       'owner', coalesce(brain_ent_ref(c->>'owner', refmap), 'me'), 'beneficiary', brain_ent_ref(c->>'beneficiary', refmap),
       'action', c->>'action', 'due_at', nullif(c->>'due_at', ''), 'evidence', c->>'evidence', 'pursuit_id', pid, 'goal_id', gid,
@@ -4665,3 +4665,114 @@ begin
   end if;
   return done;
 end $$;
+
+
+-- ===== install =====
+
+
+-- ===== Security: only the server (service_role) may call functions or read tables =====
+alter table public.agent_asks enable row level security;
+alter table public.agent_flags enable row level security;
+revoke all on all tables in schema public from anon, authenticated;
+revoke all on all sequences in schema public from anon, authenticated;
+revoke execute on all functions in schema public from public, anon, authenticated;
+grant execute on all functions in schema public to service_role;
+alter default privileges in schema public revoke execute on functions from public, anon, authenticated;
+alter default privileges in schema public revoke all on tables from anon, authenticated;
+
+-- ===== Install and doctor (called by ./install.sh with the service_role key) =====
+create or replace function public.brain_secret_ensure(p_name text, p_value text default null)
+ returns text language plpgsql security definer set search_path to 'public', 'pg_temp' as
+$$
+declare v text; sid uuid;
+begin
+  select id, decrypted_secret into sid, v from vault.decrypted_secrets where name = p_name;
+  if sid is null then
+    v := coalesce(p_value, encode(extensions.gen_random_bytes(32), 'hex'));
+    perform vault.create_secret(v, p_name);
+  elsif p_value is not null and p_value <> v then
+    perform vault.update_secret(sid, p_value);
+    v := p_value;
+  end if;
+  return v;
+end $$;
+
+create or replace function public.brain_install(p_project_url text, p_modules text[] default '{}')
+ returns jsonb language plpgsql security definer set search_path to 'public', 'pg_temp' as
+$$
+declare url text := rtrim(p_project_url, '/'); out jsonb; jobs text[];
+begin
+  if url !~ '^https://[a-z0-9]+\.supabase\.co$' then
+    raise exception 'project url should look like https://<ref>.supabase.co, got %', p_project_url;
+  end if;
+  perform brain_secret_ensure('brain_project_url', url);
+  perform brain_secret_ensure('brain_cron_secret');
+  out := jsonb_build_object(
+    'connector_url', url || '/functions/v1/brain-mcp/' || brain_secret_ensure('brain_mcp_secret'),
+    'ingest_secret', brain_secret_ensure('brain_ingest_secret'));
+  if 'agent' = any(p_modules) then
+    out := out || jsonb_build_object('agent_url', url || '/functions/v1/agent-mcp',
+                                     'agent_key', brain_secret_ensure('brain_agent_secret'));
+  end if;
+  if 'gmail' = any(p_modules) then
+    out := out || jsonb_build_object('gmail_bridge_secret', brain_secret_ensure('brain_gmail_bridge_secret'));
+  end if;
+  begin
+    jobs := brain_schedule_jobs(p_modules);
+  exception when others then
+    jobs := array['pg_cron is not enabled: ' || sqlerrm];
+  end;
+  insert into kv(key, value) values ('installed_modules', to_jsonb(p_modules))
+  on conflict (key) do update set value = excluded.value;
+  return out || jsonb_build_object('schedules', to_jsonb(jobs));
+end $$;
+
+create or replace function public.brain_doctor()
+ returns jsonb language plpgsql security definer set search_path to 'public', 'pg_temp' as
+$$
+declare r jsonb := '[]'; mods text[] := coalesce(array(select jsonb_array_elements_text(brain_setting('installed_modules', '[]'))), '{}');
+  need text[] := array['brain_project_url', 'brain_cron_secret', 'brain_mcp_secret', 'brain_ingest_secret'];
+  s text; n int; last_ok timestamptz; last_run record;
+begin
+  -- settings
+  r := r || jsonb_build_object('check', 'owner set up', 'ok', brain_setting('owner_name') is not null,
+    'detail', coalesce(brain_owner_name() || ', ' || brain_tz(), 'not set'),
+    'fix', 'Run the setup conversation in Claude, or: select brain_setup(''{"owner_name": "Your Name", "timezone": "America/New_York"}'')');
+  -- secrets
+  if 'agent' = any(mods) then need := array_append(need, 'brain_agent_secret'); end if;
+  if 'gmail' = any(mods) then need := need || array['brain_gmail_bridge_secret', 'brain_gmail_bridge_url']; end if;
+  foreach s in array need loop
+    r := r || jsonb_build_object('check', 'secret ' || s, 'ok', exists (select 1 from vault.decrypted_secrets where name = s),
+      'fix', case when s = 'brain_gmail_bridge_url' then 'Deploy the Gmail bridge (docs/gmail.md), then ./install.sh gmail-url <url>'
+                  else 'Run ./install.sh again' end);
+  end loop;
+  -- schedules
+  begin
+    select count(*) into n from cron.job where jobname like 'brain-%' and active;
+    r := r || jsonb_build_object('check', 'schedules', 'ok', n >= 4, 'detail', n || ' active',
+      'fix', 'Enable pg_cron (Database, Extensions), then ./install.sh again');
+  exception when others then
+    r := r || jsonb_build_object('check', 'schedules', 'ok', false, 'detail', 'pg_cron not enabled',
+      'fix', 'Enable pg_cron and pg_net in Database, Extensions, then ./install.sh again');
+  end;
+  -- recent calls from the database to the functions
+  begin
+    execute $q$ select count(*) filter (where status_code between 200 and 299), count(*) from net._http_response
+                where created > now() - interval '2 hours' $q$ into n, s;
+    r := r || jsonb_build_object('check', 'function calls (2 h)', 'ok', n > 0 or s::int = 0,
+      'detail', n || ' ok of ' || s, 'fix', 'Deploy the functions (./install.sh) and check GEMINI_API_KEY with: supabase secrets list');
+  exception when others then null;
+  end;
+  -- compiler
+  select max(started_at) filter (where status = 'ok') into last_ok from runs where agent in ('compiler', 'followups');
+  r := r || jsonb_build_object('check', 'compiler', 'ok', last_ok is not null and last_ok > now() - interval '3 hours'
+      or not exists (select 1 from raw_events where status = 'pending'),
+    'detail', brain_compiler_health()->>'line',
+    'fix', 'Needs GEMINI_API_KEY (free at aistudio.google.com): supabase secrets set GEMINI_API_KEY=...');
+  return jsonb_build_object('ok', not exists (select 1 from jsonb_array_elements(r) e where not (e->>'ok')::boolean), 'checks', r);
+end $$;
+
+revoke execute on function public.brain_secret_ensure(text, text), public.brain_install(text, text[]), public.brain_doctor()
+  from public, anon, authenticated;
+grant execute on function public.brain_secret_ensure(text, text), public.brain_install(text, text[]), public.brain_doctor()
+  to service_role;

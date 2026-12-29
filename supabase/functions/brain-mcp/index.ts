@@ -1,13 +1,19 @@
 // BRAIN-MCP: the brain connector. A small remote MCP server (Streamable HTTP, JSON responses) that
 // gives Claude (text or voice) a few safe, fixed actions on the second brain. No free-form SQL.
 // URL: <project>/functions/v1/brain-mcp/<brain_mcp_secret from Vault>
-import { checkSecret, db, loadOwner, render, TZ } from '../_shared/lib.ts';
+import { checkSecret, db, loadOwner, owner, ownerReset, render, TZ } from '../_shared/lib.ts';
 import { gConfigured, pushGoogleTasks } from '../_shared/gtasks.ts';
 
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date());
 
-const INSTRUCTIONS = `This is {{OWNER}}'s second brain: {{HIS}} schedule (school classes, recruiting events, social), people {{HE}}
+const INSTRUCTIONS = `First run: if get_daily_brief returns setup_needed, run the setup conversation before anything else.
+Ask one question at a time: name (and what {{HE}} likes to be called), timezone (a city is enough; you convert it to an IANA name
+such as America/New_York), pronouns, email addresses {{HE}} uses, school if a student. Save with setup_brain. Then ask for a center
+goal (one sentence for the next year or two) and up to 8 life areas under it (career, health, relationships...), saving each with
+add_goal (kind center first, then kind box with parent_id the center's id). Then ask what {{HE}} is working on now (a job search,
+a project, a class) and save each with add_pursuit. End by telling {{HIM}} the brain is ready and what to try first: a morning check-in.
+This is {{OWNER}}'s second brain: {{HIS}} schedule, people {{HE}}
 knows, facts, commitments, stories and Google Tasks, compiled from {{HIS}} meetings, email and calendars.
 For "morning check-in": call get_daily_brief and walk {{HIM}} through the day briefly, then ask about each
 hypothesis one at a time and record {{HIS}} answer with confirm_hypothesis or reject_hypothesis.
@@ -185,8 +191,33 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { date: { type: 'string', description: 'YYYY-MM-DD, default today' } } },
     run: async (a: Args) => {
       const [brief, desk] = await Promise.all([rpc('brain_daily_brief', { p_day: str(a, 'date') ?? today() }), rpc('desk_control', {})]);
-      return { ...brief, my_tasks: desk.tasks, big3_today: desk.big3, big3_set: desk.big3_set, overdue_count: desk.overdue_count, desk_mode: desk.mode };
+      const setup = owner.name === 'the owner'
+        ? { setup_needed: 'This brain is not set up yet. Run the setup conversation (see instructions) before the check-in.' } : {};
+      return { ...setup, ...brief, my_tasks: desk.tasks, big3_today: desk.big3, big3_set: desk.big3_set, overdue_count: desk.overdue_count, desk_mode: desk.mode };
     } },
+  { name: 'setup_brain', readOnly: false,
+    description: 'Save who owns this brain (first-run setup, or a change {{HE}} asks for): owner_name, timezone (IANA name), owner_pronouns (he, she or they), owner_aliases (names {{HE}} goes by), owner_emails, school_entity (short id like state-u) and school_names, agent_name.',
+    inputSchema: { type: 'object', required: ['owner_name', 'timezone'], properties: {
+      owner_name: { type: 'string' }, timezone: { type: 'string' }, owner_pronouns: { type: 'string', enum: ['he', 'she', 'they'] },
+      owner_aliases: { type: 'array', items: { type: 'string' } }, owner_emails: { type: 'array', items: { type: 'string' } },
+      school_entity: { type: 'string' }, school_names: { type: 'array', items: { type: 'string' } }, agent_name: { type: 'string' } } },
+    run: async (a: Args) => {
+      const r = await rpc('brain_setup', { p: a });
+      ownerReset();
+      return r;
+    } },
+  { name: 'add_goal', readOnly: false,
+    description: 'Add or change a goal {{HE}} states. kind center: the one overall goal (id "center"). kind box: a life area under it (id "box:<key>", e.g. box:health, parent_id "center", box_key the key). kind action: a concrete habit or target under a box (id "action:<key>:<n>", parent_id the box), optionally weekly_target and unit.',
+    inputSchema: { type: 'object', required: ['id', 'kind', 'title'], properties: {
+      id: { type: 'string' }, kind: { type: 'string', enum: ['center', 'box', 'action'] }, title: { type: 'string' },
+      parent_id: { type: 'string' }, box_key: { type: 'string' }, weekly_target: { type: 'number' }, unit: { type: 'string' }, sort: { type: 'number' } } },
+    run: (a: Args) => rpc('brain_upsert_goal', { p: a }) },
+  { name: 'add_pursuit', readOnly: false,
+    description: 'Add something {{HE}} is working on. kind area (a big theme such as a job search, id like "job-search"), project, workstream (part of an area, with parent_id), or firm (one company in a job search, id "firm:<slug>", parent_id the area, stage researching, networking, applied, test, first round, final round, offer or closed). Optional goal_id (a box) and deadline (YYYY-MM-DD).',
+    inputSchema: { type: 'object', required: ['id', 'kind', 'title'], properties: {
+      id: { type: 'string' }, kind: { type: 'string', enum: ['area', 'project', 'workstream', 'firm'] }, title: { type: 'string' },
+      parent_id: { type: 'string' }, goal_id: { type: 'string' }, stage: { type: 'string' }, deadline: { type: 'string' } } },
+    run: (a: Args) => rpc('brain_upsert_pursuit', { p: a }) },
   { name: 'get_schedule', readOnly: true,
     description: 'Calendar events (school classes, recruiting, social; Outlook, Partiful and Google combined) for a date range, with clashes.',
     inputSchema: { type: 'object', properties: {

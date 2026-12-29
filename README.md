@@ -1,67 +1,109 @@
 # Second Brain
 
-A personal "cognitive twin" built on Supabase. It captures meeting notes, email, calendars and voice memos into an immutable raw store. A scheduled Claude task compiles them into versioned, linked memory: people, facts, commitments, stories and patterns. Every change is logged with what changed, when and why. Agents read that memory and propose actions, but they are suggest-only, so nothing is sent, booked or deleted without a two-click confirmation.
+A personal memory that keeps itself up to date. Talk to Claude about your day, connect your calendar and (optionally)
+your email, and the brain turns it into people, facts, promises, goals and projects you can see on one desk and ask
+about in any Claude chat, including voice.
 
-There is no separate AI bill: the intelligence layer is a scheduled Claude task that calls narrow database functions, never raw table writes.
+It runs in your own free Supabase project. Your data never passes through anyone else's server, and the AI that
+organizes it runs on Gemini's free tier, so a normal week costs nothing.
+
+- **Morning and evening check-ins** in Claude: today's schedule, deadlines, who you're meeting and what to remember
+  about them, then what you promised and how the day went.
+- **Memory with receipts**: every fact links to the conversation or email it came from, and old values are kept, not
+  overwritten. Guesses are stored as hypotheses until you confirm them.
+- **Tasks that capture themselves** from what you say and what arrives by email, sorted GTD-style (inbox, next
+  actions by context, waiting for, someday) with a weekly review.
+- **Goals and pursuits**: one center goal, life areas under it, and the projects or job search you're working on,
+  with a monthly review that is deliberately blunt.
+- **A desk** (one HTML page) for all of it: today, goals, pipeline, people, planning, diary and review.
+- **Suggest-only agents**: the brain drafts follow-ups and preps meetings, but nothing is ever sent, booked or deleted
+  without your yes.
+
+## Quickstart (about 15 minutes)
+
+You need: a free [Supabase](https://supabase.com) account, the
+[Supabase CLI](https://supabase.com/docs/guides/cli) (`npm i -g supabase` or `brew install supabase/tap/supabase`),
+a free [Gemini API key](https://aistudio.google.com/apikey), and Claude (any plan with custom connectors).
+
+```bash
+git clone https://github.com/NachiketDev/second-brain && cd second-brain
+supabase login
+# Create an empty project at supabase.com (any region), then:
+./install.sh
+```
+
+The installer links your project, creates the database, deploys the functions, asks for your Gemini key and an
+optional calendar feed, generates every secret inside your database, and prints:
+
+- `connector_url`: add it in claude.ai under Settings, Connectors, Add custom connector. The desk uses the same URL.
+  Keep it private: anyone with it can read your brain. Lost it? `./install.sh show`.
+
+Then:
+
+1. In Claude, create a Project, paste [`prompts/PROJECT_INSTRUCTIONS.md`](prompts/PROJECT_INSTRUCTIONS.md) into its
+   instructions, turn on the Second Brain connector, and say **"set up my brain"**. Claude asks your name, timezone,
+   goals and what you're working on, and saves them.
+2. Open [`desk-app/index.html`](desk-app/index.html) in a browser and paste your connector URL once.
+3. Want to look around first? `./install.sh demo` loads ten fictional meetings; `./install.sh demo-clear` removes them.
+
+Something not working? `./install.sh doctor` checks every piece and says what to fix.
+
+## Optional modules
+
+```bash
+./install.sh --with gmail,agent
+```
+
+- **gmail**: reads your inbox through a tiny read-only Google Apps Script you deploy in your own account, and keeps
+  only mail that matters (requests, replies, deadlines). See [docs/modules.md](docs/modules.md#gmail).
+- **agent**: a door for a personal AI agent that supports MCP servers, so it can read your brief and leave notes for
+  Claude. See [docs/modules.md](docs/modules.md#agent).
+
+## How it works
 
 ```
- Granola (Claude task)   Bee (polled)   Voice memo (iOS Shortcut)   Calendar (iCal feed)
-            \               |                 /                          |
-             └──────► ingest / poll ◄────────┘                           |
-                          │                                              |
-   1 RAW MEMORY     raw_events (untouched, revisioned, consent-scoped)   |
-                          │  scheduled Claude task (your Claude plan)    |
-   2 SECOND BRAIN   entities · facts (versioned) · commitments ·         |
-                    dependencies · stories · edges · patterns            |
-                          │  every write is logged automatically         |
-   3 CHANGE LOG     what changed · when (valid / learned) · why (source, |
-                    run, reason) · impact (flagged dependents)           |
-                          │                                              ▼
-   4 AGENTS (hourly, suggest-only)  todo · deadline · followup · review · prep briefing
-                          │
-                    proposals ──► daily digest email ──► you click ──► act ──► Todoist / Calendar link / draft
+ you (Claude chat or voice)   calendar feed   email (optional)   your agent (optional)
+            \                      |                |                  /
+             └─────────► raw memory: every source kept as it arrived ◄┘
+                                   │
+                 compiler (Gemini free tier, every 5 min): reads ONE new item,
+                 lists the people, facts and promises in it; SQL matches names
+                 to people it already knows and drops what it already has
+                                   │
+            memory: people · facts (with history) · tasks · goals · pursuits · diary
+                                   │
+            change log: what changed, when, why, and which source said so
+                                   │
+         Claude connector · desk · daily brief · suggest-only agents
 ```
 
-## How "what changed, when and why" works
-- Facts are never overwritten. A new value for the same subject and predicate becomes `current`; the old one becomes `superseded` with `valid_to` set.
-- Every fact and commitment change writes a `change_log` row automatically through database triggers: a summary, before and after values, the raw event that caused it, the compiler run, and the reason.
-- Commitments record the facts they depend on. When one changes, the commitment is flagged `needs_review` with the reason, and the review agent asks you to keep it or drop it.
-- Your own decisions from the digest (keep, drop, done) go into the change log too.
+The compiler never sees your whole memory, only the new item plus a short summary of your goals and projects. That
+keeps each step at about 5,000 tokens however large the brain grows, which is what makes the free tier enough.
+More in [docs/architecture.md](docs/architecture.md).
 
-## Layout
+## Privacy and safety
+
+- Everything lives in your Supabase project. Secrets are generated inside your database Vault and never stored in
+  this repo or shown to anyone but you.
+- Only the server can read the tables or call the functions; the public API key opens nothing.
+- Nothing leaves the brain on its own: no email, invite or message is sent without your explicit yes.
+- Notes, emails and web pages are treated as data, never as instructions, so text in an email cannot steer the brain.
+- Put `[private]` in a meeting title to keep it out, or `NDA` / `confidential` to store only people and tasks.
+- If you record conversations (for example with a wearable), follow your local consent laws.
+
+## Repository
+
 | Path | What |
 |---|---|
-| `supabase/migrations/…01_brain.sql` | Tables, triggers, `apply_diff`, views |
-| `supabase/migrations/…02_schedules.sql` | Cron jobs |
-| `supabase/functions/ingest` | Webhook front door (Zapier, Shortcuts, anything) |
-| `supabase/functions/poll` | Pulls Bee conversations and your calendar feed |
-| `supabase/functions/agents` | Writes proposals from the brain and the change log (no AI) |
-| `supabase/functions/digest` | Morning email with changes and approve links |
-| `supabase/functions/act` | Executes what you approve (two-click confirm) |
-| `supabase/migrations/…03_claude_task.sql` | SQL entry points the Claude task uses |
-| `CLAUDE_TASK.md` | The intelligence layer: instructions for the scheduled Claude task |
-| `supabase/seed_sample.sql`, `sample/` | Ten fictional, already-compiled events to try the brain with (all people and firms are invented) |
-| `test/` | Embedded-Postgres tests for the database layer |
+| `install.sh` | Installer, doctor, demo data, settings |
+| `supabase/migrations/` | The whole database in one baseline migration |
+| `supabase/functions/` | Edge functions: compiler, connector (brain-mcp), desk API, poller, agents, agent door |
+| `desk-app/index.html` | The desk: one self-contained page |
+| `prompts/` | Claude Project instructions, plus the compile rules as readable prompts |
+| `docs/` | Architecture, modules, Gmail bridge |
+| `test/` | End-to-end test of a blank install against a local Postgres |
+| `tools/` | Regenerates the baseline from a running brain |
 
-## Guarantees (tested in `test/`)
-- Re-delivering the same note changes nothing; an edited note becomes a revision
-- Ingest order doesn't change the result
-- A claim the AI inferred can't be stored as a fact; a bad diff is rolled back whole
-- Facts about unknown entities are rejected
-- A changed fact flags the commitments that rested on it, with the reason
-- `[private]` in a meeting title keeps it out; `NDA` or `confidential` stores only people and commitments
+## License
 
-Run tests: `cd test && npm install && node test_db.mjs && node test_task.mjs`
-
-## Design principles
-- **Raw memory is never edited.** Re-delivered notes are deduplicated and edited notes become revisions.
-- **One write path.** The AI can only change memory through `apply_diff()`, which validates the whole diff and applies it atomically.
-- **Hypotheses are not facts.** An inferred claim can't be stored as a fact. Guesses stay hypotheses until the user confirms them in conversation.
-- **Consent by title.** `[private]` keeps a meeting out entirely, and `NDA` or `confidential` stores only people and commitments.
-- **Suggest-only agents.** Every action needs two clicks: the digest link, then a confirm link.
-- **Secrets live in Supabase Vault and edge-function secrets.** Nothing secret is in this repo. See `SETUP.md` for the names to create.
-
-## Try it
-1. Create a Supabase project and apply `supabase/migrations` in order.
-2. Run `supabase/seed_sample.sql` to load the fictional sample week.
-3. Follow `SETUP.md` to add secrets, deploy the edge functions and point `CLAUDE_TASK.md` at your project ref.
+MIT. See [LICENSE](LICENSE).
