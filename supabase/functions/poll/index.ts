@@ -1,12 +1,16 @@
 // POLL (cron, every 15 min): pulls sources that can't push.
 //  - Bee: GET /v1/conversations (Bee has no webhooks). New or changed conversations -> raw_events.
-//  - Calendar: your Google Calendar "secret address in iCal format" -> calendar_events (used by the prep agent).
-import { db, handler, requireCron } from '../_shared/lib.ts';
+//    Recordings that start during a class on the calendar are never kept.
+//  - Calendar: one or more iCal feeds in CALENDAR_ICS_URL (comma separated) -> calendar_events.
+//  - Google Tasks: two-way sync with the commitments table (push the brain's changes, then pull ticks).
+//  - Google Calendar: planned time blocks pushed to the separate Brain calendar.
+import { db, handler, requireCron, TZ } from '../_shared/lib.ts';
 import { ingestOne } from '../_shared/ingest.ts';
+import { gConfigured, pullGoogleTasks, pushGoogleTasks } from '../_shared/gtasks.ts';
+import { pushCalendarBlocks } from '../_shared/gcal.ts';
 
 const BEE = Deno.env.get('BEE_API_BASE') ?? 'https://api.developer.bee.amazon.dev';
 
-// Bee's response shapes aren't fully documented; pull text from whichever fields exist.
 // deno-lint-ignore no-explicit-any
 export function beeText(c: any): string {
   const utter = (c.transcriptions ?? c.utterances ?? c.transcript?.utterances ?? [])
@@ -23,6 +27,14 @@ export function beeText(c: any): string {
   ].filter(Boolean).join('\n\n');
 }
 
+// Bee sends times as epoch milliseconds (or ISO strings); normalise to ISO.
+export function beeTime(t: unknown): string {
+  if (typeof t === 'number') return new Date(t < 1e12 ? t * 1000 : t).toISOString();
+  if (typeof t === 'string' && /^\d+$/.test(t)) return beeTime(Number(t));
+  if (typeof t === 'string' && !Number.isNaN(Date.parse(t))) return new Date(t).toISOString();
+  return new Date().toISOString();
+}
+
 async function pollBee() {
   const token = Deno.env.get('BEE_API_TOKEN');
   if (!token) return { bee: 'skipped (no BEE_API_TOKEN)' };
@@ -31,9 +43,11 @@ async function pollBee() {
   if (!res.ok) throw new Error(`Bee list ${res.status}: ${await res.text()}`);
   const body = await res.json();
   const list = body.conversations ?? body.data ?? body.items ?? (Array.isArray(body) ? body : []);
-  let stored = 0;
+  let stored = 0, classes = 0;
   for (const item of list) {
-    if (item.state && !['COMPLETED', 'completed', 'done'].includes(item.state)) continue;   // still recording
+    if (item.state && !['COMPLETED', 'completed', 'done'].includes(item.state)) continue;
+    const { data: cls } = await db().rpc('is_class_time', { p_at: beeTime(item.start_time ?? item.created_at) });
+    if (cls) { classes++; continue; }
     const d = await fetch(`${BEE}/v1/conversations/${item.id}`, { headers: h });
     if (!d.ok) continue;
     const full = await d.json();
@@ -42,17 +56,16 @@ async function pollBee() {
     if (!content) continue;
     const r = await ingestOne({
       provider: 'bee', kind: 'conversation', external_id: String(conv.id ?? item.id),
-      occurred_at: conv.start_time ?? conv.created_at ?? item.start_time ?? new Date().toISOString(),
+      occurred_at: beeTime(conv.start_time ?? conv.created_at ?? item.start_time),
       title: conv.short_summary?.slice(0, 120) ?? 'Bee conversation', content,
-      payload: { location: conv.primary_location ?? null },
+      payload: { location: conv.primary_location ?? null, bee_start: conv.start_time ?? null,
+        bee_end: conv.end_time ?? null, bee_fields: Object.keys(conv).slice(0, 40) },
     });
     if (r.result === 'stored' || r.result === 'revision') stored++;
   }
-  return { bee: `${list.length} seen, ${stored} new` };
+  return { bee: `${list.length} seen, ${stored} new, ${classes} class recordings skipped` };
 }
 
-// ── Minimal iCal parser (Google's secret iCal feed). Recurring masters are expanded only for simple
-//    weekly/daily rules within the 14-day window; everything else uses its listed instances.
 export function parseIcs(text: string) {
   const lines = text.replace(/\r\n[ \t]/g, '').split(/\r?\n/);
   const events: Record<string, string | string[]>[] = [];
@@ -82,8 +95,7 @@ export function icsDate(v: string, tzid?: string): Date {
   if (!m) return new Date(v);
   const [, y, mo, d, h = '00', mi = '00', s = '00', z] = m;
   if (z) return new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +s));
-  const tz = tzid ?? Deno.env.get('BRAIN_TIMEZONE') ?? 'America/New_York';
-  // Interpret wall-clock time in tz: read that zone's UTC offset at the guessed instant, then correct.
+  const tz = tzid ?? TZ;
   const wall = Date.UTC(+y, +mo - 1, +d, +h, +mi, +s);
   const offsetAt = (t: number) => {
     const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23',
@@ -92,11 +104,10 @@ export function icsDate(v: string, tzid?: string): Date {
     return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - t;
   };
   let t = wall - offsetAt(wall);
-  t = wall - offsetAt(t);          // second pass handles instants near a DST switch
+  t = wall - offsetAt(t);
   return new Date(t);
 }
 
-// Outlook feeds use Windows zone names; map the common ones to IANA.
 const WIN_TZ: Record<string, string> = {
   'Eastern Standard Time': 'America/New_York', 'Central Standard Time': 'America/Chicago',
   'Mountain Standard Time': 'America/Denver', 'Pacific Standard Time': 'America/Los_Angeles',
@@ -111,7 +122,6 @@ export function normTz(tz?: string) {
 }
 
 const DAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
-/** Expand DAILY/WEEKLY rules in wall-clock time (so DST changes keep 10:00 at 10:00). */
 export function expand(dtstart: string, tz: string | undefined, rule: string, from: number, to: number): Date[] {
   const m = dtstart.match(/^(\d{4})(\d{2})(\d{2})(T\d{6}Z?)?$/);
   const first = icsDate(dtstart, tz);
@@ -130,7 +140,7 @@ export function expand(dtstart: string, tz: string | undefined, rule: string, fr
   let n = 0;
   for (let day = 0; day < 800; day++) {
     const d = new Date(base + day * 864e5);
-    const weeks = Math.floor((day + baseDow) / 7);   // week index, weeks start Sunday
+    const weeks = Math.floor((day + baseDow) / 7);
     const ok = freq === 'DAILY' ? day % interval === 0
       : weeks % interval === 0 && (byday?.length ? byday.includes(d.getUTCDay()) : d.getUTCDay() === baseDow);
     if (!ok) continue;
@@ -142,20 +152,21 @@ export function expand(dtstart: string, tz: string | undefined, rule: string, fr
   return out;
 }
 
+const hostOf = (url: string, i: number) => { try { return new URL(url).host; } catch { return `feed ${i + 1}`; } };
+
 async function pollCalendar() {
   const urls = (Deno.env.get('CALENDAR_ICS_URL') ?? '').split(/[\s,]+/).filter(Boolean)
     .map(u => u.replace(/^webcal:/i, 'https:'));
   if (!urls.length) return { calendar: 'skipped (no CALENDAR_ICS_URL)' };
   const now = Date.now(), from = now - 864e5, to = now + 14 * 864e5;
   const rows = new Map<string, Record<string, unknown>>();
-  const seen = new Set<string>();   // same event in two feeds (e.g. Partiful RSVP also in Outlook)
+  const seen = new Set<string>();
   const report: string[] = [];
   for (const [i, url] of urls.entries()) {
     try {
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const events = parseIcs(await res.text());
-      // moved/edited single instances of a series, so the master's original slot is dropped
       const overridden = new Set(events.filter(e => e['RECURRENCE-ID'])
         .map(e => `${e.UID}@${icsDate(e['RECURRENCE-ID'] as string, normTz(e['RECURRENCE-ID_TZID'] as string)).toISOString()}`));
       let n = 0;
@@ -189,8 +200,8 @@ async function pollCalendar() {
           n++;
         }
       }
-      report.push(`${new URL(url).host}: ${n}`);
-    } catch (err) { report.push(`${(() => { try { return new URL(url).host; } catch { return `feed ${i + 1}`; } })()}: error ${(err as Error).message}`); }
+      report.push(`${hostOf(url, i)}: ${n}`);
+    } catch (err) { report.push(`${hostOf(url, i)}: error ${(err as Error).message}`); }
   }
   if (rows.size) {
     const { error } = await db().from('calendar_events').upsert([...rows.values()], { onConflict: 'uid' });
@@ -199,10 +210,24 @@ async function pollCalendar() {
   return { calendar: `${rows.size} events in window (${report.join(', ')})` };
 }
 
+// Push the brain's task changes to Google first (the brain wins), then pull ticks made in Google.
+async function syncTasks() {
+  if (!gConfigured()) return { gtasks: 'not connected' };
+  const push = await pushGoogleTasks();
+  const pull = await pullGoogleTasks();
+  return { gtasks: { push, pull } };
+}
+
+// Planned time blocks to the Brain calendar (waits quietly until the Google sign-in includes Calendar).
+async function syncBlocks() {
+  if (!gConfigured()) return { gcal: 'not connected' };
+  return { gcal: await pushCalendarBlocks() };
+}
+
 Deno.serve(handler(async (req) => {
   await requireCron(req);
   const out: Record<string, unknown> = {};
-  for (const [name, fn] of [['bee', pollBee], ['calendar', pollCalendar]] as const) {
+  for (const [name, fn] of [['bee', pollBee], ['calendar', pollCalendar], ['gtasks', syncTasks], ['gcal', syncBlocks]] as const) {
     try { Object.assign(out, await fn()); } catch (e) { out[name] = `error: ${(e as Error).message}`; }
   }
   return out;
